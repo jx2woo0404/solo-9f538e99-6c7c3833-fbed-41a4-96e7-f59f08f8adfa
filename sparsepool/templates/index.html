@@ -59,6 +59,14 @@
   .tag { display: inline-block; font: 11px var(--mono); padding: 0 6px; border-radius: 3px;
          border: 1px solid var(--line); color: var(--dim); }
   .tag.on { color: var(--ok); border-color: #2a5a3d; }
+  .tag.off { color: var(--err); border-color: #6a2b2b; }
+  .tag.chg { color: var(--warn); border-color: #6a5326; }
+  tr.first-change { background: #241f10; }
+  tr.changed td { color: var(--warn); }
+  .scroll { max-height: 420px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+  .scroll table { margin: 0; }
+  .scroll th, .scroll td { padding: 4px 6px; white-space: nowrap; }
+  .reason { font-family: inherit; white-space: normal; min-width: 220px; text-align: left !important; color: var(--dim); }
   pre.dump { margin: 10px 0 0; background: #0b1015; border: 1px solid var(--line); border-radius: 6px;
              padding: 10px 12px; font: 12px/1.5 var(--mono); max-height: 300px; overflow: auto;
              white-space: pre-wrap; word-break: break-all; }
@@ -129,6 +137,92 @@
       测试卷只能使用「可再分给测试卷」的余量；余量为零时仍可覆盖自己已有的块（原地改写，净占用不变），但不能申请新块。
       创建快照前会先核对快照后的预留，空间不够就整笔拒绝，原数据与已有快照保持不变。
     </p>
+  </div>
+
+  <div class="panel">
+    <h2>容量复盘：换个池容量会先影响哪笔操作</h2>
+    <form method="post" action="{{ url_for('replay') }}" class="row">
+      <label class="hint" for="replay_capacity">备选池容量（块）</label>
+      <input id="replay_capacity" type="number" name="capacity" min="1" max="2000000"
+             placeholder="如 {{ s.capacity_blocks - 2 }}" required>
+      <button class="primary" type="submit">在独立空池按记录重跑</button>
+      <span class="hint">沿用当前卷大小（生产 {{ s.prod_blocks }} 块 / 测试 {{ s.test_blocks }} 块）与原块池规则；复盘只读，不影响原池读写。</span>
+    </form>
+    {% if replay %}
+    <div style="margin-top:12px">
+      <p class="hint" style="margin:4px 0">
+        备选容量 <b class="num">{{ replay.candidate_capacity }}</b> 块（原容量 {{ replay.current_capacity }} 块）·
+        重放记录 {{ replay.replayed_count }} / {{ replay.log_limit }} 笔
+        {% if replay.baseline_mismatches %}
+        · <span style="color:var(--err)">原容量重放有 {{ replay.baseline_mismatches|length }} 笔与记录不符（{{ replay.baseline_mismatches|join(', ') }}），复盘结果不可信</span>
+        {% else %}
+        · <span style="color:var(--ok)">原容量重放每笔判定与记录完全一致</span>
+        {% endif %}
+      </p>
+      {% if replay.first_change_seq is none %}
+      <p class="hint" style="margin:4px 0">没有任何一笔操作的成败或拒绝原因发生变化。</p>
+      {% else %}
+      <p class="hint" style="margin:4px 0">
+        第一笔变化：<b class="num" style="color:var(--warn)">第 {{ replay.first_change_seq }} 笔</b>（高亮行）。
+        下表“原池”为持久化记录中的判定，“复盘”为备选容量下独立空池重放的判定。
+      </p>
+      {% endif %}
+      <div class="scroll" style="margin-top:8px">
+      <table>
+        <tr>
+          <th>#</th><th>操作</th><th>卷/块</th>
+          <th>原池判定</th><th>原池实占</th><th>原池预留</th>
+          <th>复盘判定</th><th>复盘实占</th><th>复盘预留</th>
+          <th>拒绝原因（变化时）</th>
+        </tr>
+        {% for r in replay.rows %}
+        {% set changed = r.accepted != r.record_accepted or r.reason != r.record_reason %}
+        <tr class="{% if r.seq == replay.first_change_seq %}first-change{% elif changed %}changed{% endif %}">
+          <td style="text-align:left">{{ r.seq }}</td>
+          <td style="text-align:left">{{ r.op_label }}</td>
+          <td>{% if r.volume %}{{ r.volume }}#{{ r.lba }}{% else %}—{% endif %}</td>
+          <td>{% if r.record_accepted %}<span class="tag on">成功</span>{% else %}<span class="tag off">拒绝</span>{% endif %}</td>
+          <td>{{ r.record_used }}</td><td>{{ r.record_reserve }}</td>
+          <td>{% if r.accepted %}<span class="tag on">成功</span>{% else %}<span class="tag off">拒绝</span>{% endif %}{% if changed %} <span class="tag chg">变化</span>{% endif %}</td>
+          <td>{{ r.used }}</td><td>{{ r.reserve }}</td>
+          <td class="reason">{% if changed %}{{ r.reason if not r.accepted else r.record_reason }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="panel">
+    <h2>操作记录（初始化后前 {{ 32 }} 次两卷写入与快照增删，含被拒操作，持久化保存）</h2>
+    {% if op_log %}
+    <div class="scroll">
+    <table>
+      <tr><th>#</th><th>时间 (UTC)</th><th>操作</th><th>卷/块</th><th>判定</th><th>实占</th><th>生产预留</th><th>拒绝原因</th></tr>
+      {% for r in op_log %}
+      <tr>
+        <td style="text-align:left">{{ r.seq }}</td>
+        <td>{{ r.created_at }}</td>
+        <td style="text-align:left">
+          {% if r.op_type == 'prod_write' %}生产卷写入
+          {% elif r.op_type == 'test_write' %}测试卷写入
+          {% elif r.op_type == 'snapshot_create' %}创建快照
+          {% elif r.op_type == 'snapshot_delete' %}删除快照
+          {% else %}{{ r.op_type }}{% endif %}
+        </td>
+        <td>{% if r.volume %}{{ r.volume }}#{{ r.lba }}{% else %}—{% endif %}</td>
+        <td>{% if r.accepted %}<span class="tag on">成功</span>{% else %}<span class="tag off">拒绝</span>{% endif %}</td>
+        <td>{{ r.used }}</td>
+        <td>{{ r.reserve }}</td>
+        <td class="reason">{{ r.reason or '' }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    </div>
+    {% else %}
+    <p class="hint" style="margin:4px 0">尚无写入或快照操作。</p>
+    {% endif %}
   </div>
 
   <div class="grid">

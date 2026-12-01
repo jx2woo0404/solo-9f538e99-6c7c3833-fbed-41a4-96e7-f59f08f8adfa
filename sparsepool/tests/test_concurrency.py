@@ -20,6 +20,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from store import StorageError, Store  # noqa: E402
+from replay import replay_capacity  # noqa: E402
 
 
 class ConcurrencyStress(unittest.TestCase):
@@ -95,6 +96,16 @@ class ConcurrencyStress(unittest.TestCase):
                     self.assertIsInstance(outcomes["snap"], str)
                     self.assertEqual(s.summary()["snapshots"], [])
 
+                # The contention-written log must still replay exactly:
+                # same-capacity replay reproduces every verdict and figure.
+                log = s.recent_log()
+                self.assertEqual([r["seq"] for r in log],
+                                 list(range(1, len(log) + 1)),
+                                 f"round {round_no}: gaps in op log")
+                result = replay_capacity(s, capacity)
+                self.assertEqual(result["baseline_mismatches"], [],
+                                 f"round {round_no}: replay diverged from log")
+
     def test_parallel_test_writers_never_break_reserve(self):
         with tempfile.TemporaryDirectory() as tmp:
             s = Store(os.path.join(tmp, "c.db"))
@@ -129,6 +140,7 @@ class ConcurrencyStress(unittest.TestCase):
             for t in threads:
                 t.join()
             self.assertEqual(errors, [])
+            self.assertEqual(replay_capacity(s, 20)["baseline_mismatches"], [])
 
 
 if __name__ == "__main__":

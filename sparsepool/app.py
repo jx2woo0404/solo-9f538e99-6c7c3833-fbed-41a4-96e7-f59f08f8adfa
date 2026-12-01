@@ -8,6 +8,7 @@ from flask import (Flask, flash, get_flashed_messages, redirect,
                    render_template, request, url_for)
 
 from store import BLOCK_SIZE, StorageError, Store
+from replay import replay_capacity
 
 
 def create_app(db_path: str | None = None) -> Flask:
@@ -49,6 +50,8 @@ def create_app(db_path: str | None = None) -> Flask:
         return render_template(
             "index.html",
             state={"pool": summary, "summary": summary, "reads": last_read},
+            replay=app.config.get("REPLAY"),
+            op_log=store.recent_log() if summary else [],
             flashes=[(m, c == "error")
                      for c, m in get_flashed_messages(with_categories=True)],
         ), status
@@ -86,6 +89,22 @@ def create_app(db_path: str | None = None) -> Flask:
     def index():
         if not store.is_configured():
             app.config["READS"] = {}
+        return render_page()
+
+    @app.post("/replay")
+    def replay():
+        try:
+            capacity = parse_int("capacity", "备选池容量")
+            result = replay_capacity(store, capacity)
+        except StorageError as exc:
+            return fail(exc)
+        app.config["REPLAY"] = result
+        if result["first_change_seq"] is None:
+            flash("复盘完成：记录中的每笔判定都与原池一致，没有发生变化的操作。", "ok")
+        else:
+            flash(
+                f"复盘完成：第 {result['first_change_seq']} 笔操作的成败或拒绝原因首先发生变化。",
+                "ok")
         return render_page()
 
     @app.post("/setup")

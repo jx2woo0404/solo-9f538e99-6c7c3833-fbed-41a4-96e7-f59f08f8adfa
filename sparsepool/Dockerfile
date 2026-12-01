@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY store.py app.py ./
+COPY store.py replay.py app.py ./
 COPY templates ./templates
 
 RUN mkdir -p /data && chown -R nobody:nogroup /data

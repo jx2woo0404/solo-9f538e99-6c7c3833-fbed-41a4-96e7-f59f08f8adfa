@@ -51,11 +51,24 @@ from __future__ import annotations
 import os
 import random
 import sqlite3
+import threading
 import time
 
 BLOCK_SIZE = 4096
 MAX_BLOCKS = 2_000_000
 LOCK_RETRIES = 12
+LOG_LIMIT = 32
+
+# User-facing refusal messages, shared with the replay engine so a what-if
+# rerun can compare rejection reasons byte for byte.
+ERR_TEST_NO_HEADROOM = "余量为零：测试卷不能申请新块，只可覆盖自己已有的块。"
+ERR_TEST_EATS_RESERVE = "空间不足：本次写入会侵占生产卷预留。"
+ERR_GUARD = "空间不足：该操作会侵占生产卷预留，已拒绝并保持原数据不变。"
+ERR_SNAP_EXISTS = "已存在一份只读快照，删除后才能再创建。"
+ERR_SNAP_NO_SPACE = ("空间不足：创建快照后无法保证生产卷每块仍可重写；"
+                     "快照未创建，原数据保持不变。")
+ERR_SNAP_NOT_FOUND = "快照不存在。"
+ERR_LBA_RANGE = "块号超出范围 0–{upper}。"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pool (
@@ -93,6 +106,20 @@ CREATE TABLE IF NOT EXISTS snap_blocks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snap_blocks_phys ON snap_blocks(phys_id);
+
+CREATE TABLE IF NOT EXISTS op_log (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_type    TEXT    NOT NULL,
+    volume     TEXT,
+    lba        INTEGER,
+    accepted   INTEGER NOT NULL,
+    reason     TEXT,
+    used       INTEGER NOT NULL,
+    reserve    INTEGER NOT NULL,
+    created_at TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_op_log_seq ON op_log(seq);
 """
 
 
@@ -121,6 +148,10 @@ class Store:
 
     def __init__(self, db_path: str):
         self.db_path = db_path
+        # Serialises mutating operations in this process so the persistent
+        # op_log order matches the real block-pool decision order.  SQLite's
+        # own write lock still serialises across connections/processes.
+        self._mutation_lock = threading.RLock()
         try:
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         except OSError:
@@ -172,6 +203,85 @@ class Store:
         finally:
             conn.close()
 
+    # -- operation log ----------------------------------------------------
+
+    @staticmethod
+    def _insert_log(conn, entry: dict) -> None:
+        # Only the first LOG_LIMIT decisions after pool initialisation are
+        # recorded, so a what-if rerun can replay them from an empty pool in
+        # the exact order the real pool judged them.
+        if conn.execute("SELECT COUNT(*) AS n FROM op_log").fetchone()["n"] >= LOG_LIMIT:
+            return
+        conn.execute(
+            """INSERT INTO op_log(op_type, volume, lba, accepted, reason,
+                                  used, reserve, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (entry["op_type"], entry.get("volume"), entry.get("lba"),
+             1 if entry["accepted"] else 0, entry.get("reason"),
+             entry["used"], entry["reserve"], entry["created_at"]))
+
+    def _log_refused(self, op_type: str, volume: str | None,
+                     lba: int | None, reason: str) -> None:
+        """Record a refusal in its own transaction.
+
+        The business transaction rolled back (that is what keeps the data
+        untouched), so the audit row needs a separate write.  It runs while
+        the mutation lock is held, which keeps its position consistent with
+        the actual decision order.
+        """
+        def op(conn):
+            geo = self._geometry(conn)
+            counts = self._counts(conn)
+            self._insert_log(conn, {
+                "op_type": op_type, "volume": volume, "lba": lba,
+                "accepted": False, "reason": reason,
+                "used": counts["used"],
+                "reserve": self._reserve(geo, counts),
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            })
+        self._tx(op)
+
+    def _mutate(self, op_type: str, volume: str | None, lba: int | None,
+                fn):
+        """Run a mutating operation and append its decision to the op log.
+
+        Accepted decisions are logged inside the same transaction as the
+        change itself, so an effective operation and its record can never
+        drift apart.  A refused operation rolls the business transaction
+        back and then gets a separate audit row describing the refusal.
+        """
+        with self._mutation_lock:
+            def wrapped(conn):
+                result = fn(conn)
+                summary = result if isinstance(result, dict) else \
+                    self._summary_locked(conn)
+                self._insert_log(conn, {
+                    "op_type": op_type, "volume": volume, "lba": lba,
+                    "accepted": True,
+                    "used": summary["used_physical_blocks"],
+                    "reserve": summary["reserved_blocks"],
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S",
+                                                time.gmtime()),
+                })
+                return result
+            try:
+                return self._tx(wrapped)
+            except StorageError as exc:
+                self._log_refused(op_type, volume, lba, exc.message)
+                raise
+
+    def recent_log(self, limit: int = LOG_LIMIT) -> list[dict]:
+        """Most recent decisions, oldest first (for replay ordering)."""
+        def op(conn):
+            rows = conn.execute(
+                """SELECT seq, op_type, volume, lba, accepted, reason,
+                          used, reserve, created_at
+                   FROM op_log ORDER BY seq DESC LIMIT ?""",
+                (limit,)).fetchall()
+            return [dict(r) for r in reversed(rows)]
+        return self._read_tx(op)
+
+
     # -- geometry / accounting (inside a transaction) ---------------------
 
     @staticmethod
@@ -215,8 +325,7 @@ class Store:
         counts = self._counts(conn)
         free = geo["capacity"] - counts["used"]
         if counts["used"] > geo["capacity"] or free < self._reserve(geo, counts):
-            raise StorageError(
-                "空间不足：该操作会侵占生产卷预留，已拒绝并保持原数据不变。", 409)
+            raise StorageError(ERR_GUARD, 409)
 
     def _summary_locked(self, conn) -> dict:
         geo = self._geometry(conn)
@@ -314,7 +423,7 @@ class Store:
         if not isinstance(lba, int) or isinstance(lba, bool):
             raise StorageError("块号必须为整数。", 400)
         if lba < 0 or lba >= block_count:
-            raise StorageError(f"块号超出范围 0–{block_count - 1}。", 400)
+            raise StorageError(ERR_LBA_RANGE.format(upper=block_count - 1), 400)
         return lba
 
     @staticmethod
@@ -370,7 +479,7 @@ class Store:
             # safety net; it can only fire if the invariant was already broken.
             self._guard(conn, geo)
             return self._summary_locked(conn)
-        return self._tx(op)
+        return self._mutate("prod_write", "prod", lba, op)
 
     def read_prod(self, lba: int) -> dict:
         def op(conn):
@@ -401,13 +510,13 @@ class Store:
                             - self._reserve(geo, counts))
                 if headroom < 1:
                     raise StorageError(
-                        "余量为零：测试卷不能申请新块，只可覆盖自己已有的块。"
+                        ERR_TEST_NO_HEADROOM
                         if headroom <= 0
-                        else "空间不足：本次写入会侵占生产卷预留。", 409)
+                        else ERR_TEST_EATS_RESERVE, 409)
             self._apply(conn, "test_blocks", lba, row, payload)
             self._guard(conn, geo)
             return self._summary_locked(conn)
-        return self._tx(op)
+        return self._mutate("test_write", "test", lba, op)
 
     def read_test(self, lba: int) -> dict:
         def op(conn):
@@ -427,7 +536,7 @@ class Store:
         def op(conn):
             geo = self._geometry(conn)
             if conn.execute("SELECT COUNT(*) AS n FROM snapshots").fetchone()["n"]:
-                raise StorageError("已存在一份只读快照，删除后才能再创建。", 409)
+                raise StorageError(ERR_SNAP_EXISTS, 409)
             counts = self._counts(conn)
             # After capture every written block is pinned, so the reserve
             # becomes prod_blocks.  Refuse unless free space can carry it;
@@ -436,9 +545,7 @@ class Store:
             # block of its own because it shares the production blocks.
             free = geo["capacity"] - counts["used"]
             if free < geo["prod"]:
-                raise StorageError(
-                    "空间不足：创建快照后无法保证生产卷每块仍可重写；"
-                    "快照未创建，原数据保持不变。", 409)
+                raise StorageError(ERR_SNAP_NO_SPACE, 409)
             now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
             cur = conn.execute(
                 "INSERT INTO snapshots(created_at, prod_blocks) VALUES (?, ?)",
@@ -451,7 +558,7 @@ class Store:
                 conn.execute("UPDATE pool SET refs = refs + 1 WHERE id = ?",
                              (r["phys_id"],))
             return self._summary_locked(conn)
-        return self._tx(op)
+        return self._mutate("snapshot_create", None, None, op)
 
     def read_snapshot(self, sid: int, lba: int) -> dict:
         def op(conn):
@@ -473,7 +580,7 @@ class Store:
         def op(conn):
             if conn.execute("SELECT 1 FROM snapshots WHERE id = ?",
                             (sid,)).fetchone() is None:
-                raise StorageError("快照不存在。", 404)
+                raise StorageError(ERR_SNAP_NOT_FOUND, 404)
             for r in conn.execute(
                 "SELECT phys_id FROM snap_blocks WHERE snapshot_id = ?", (sid,)
             ).fetchall():
@@ -481,4 +588,4 @@ class Store:
             conn.execute("DELETE FROM snap_blocks WHERE snapshot_id = ?", (sid,))
             conn.execute("DELETE FROM snapshots WHERE id = ?", (sid,))
             return self._summary_locked(conn)
-        return self._tx(op)
+        return self._mutate("snapshot_delete", None, sid, op)
