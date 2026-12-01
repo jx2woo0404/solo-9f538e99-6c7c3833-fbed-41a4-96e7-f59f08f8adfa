@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>精简置备 / 快照一致性演练</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #161d24; --line: #2a3641; --text: #d7e0e8;
+    --dim: #8a9aa8; --accent: #4da3ff; --ok: #3fb96b; --warn: #e0a03a; --err: #e05a5a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .2px; }
+  header p { margin: 4px 0 0; color: var(--dim); font-size: 12.5px; }
+  main { padding: 18px 24px 48px; max-width: 1180px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
+  .panel h2 { margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase;
+              letter-spacing: .08em; color: var(--dim); }
+  .bar { height: 10px; border-radius: 5px; background: #0b1015; overflow: hidden; display: flex; }
+  .bar span { display: block; height: 100%; }
+  .bar .seg-prod { background: var(--accent); }
+  .bar .seg-extra { background: var(--warn); }
+  .bar .seg-test { background: var(--ok); }
+  .bar .seg-shared { background: #7d6bb3; }
+  .legend { display: flex; gap: 14px; margin: 10px 0 0; font-size: 12px; color: var(--dim); flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: right; padding: 5px 4px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--dim); font-weight: 500; font-size: 11.5px; }
+  td { font-family: var(--mono); }
+  tr.key td { color: var(--accent); font-weight: 600; }
+  tr.derived td { color: var(--dim); }
+  .num { font-family: var(--mono); }
+  form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+  input[type=number], input[type=text] { background: #0b1015; color: var(--text); border: 1px solid var(--line);
+          border-radius: 5px; padding: 5px 7px; font: 13px var(--mono); width: 108px; }
+  input::placeholder { color: #56636f; }
+  input.wide { width: 210px; }
+  button { background: #1f2a34; color: var(--text); border: 1px solid #35434f; border-radius: 5px;
+           padding: 6px 11px; font-size: 13px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: #1d4a75; border-color: #2d6ba3; }
+  button.danger { border-color: #613333; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  select { background: #0b1015; color: var(--text); border: 1px solid var(--line); border-radius: 5px;
+           padding: 5px 7px; font: 13px var(--mono); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .hint { color: var(--dim); font-size: 12px; }
+  .flash { border-radius: 6px; padding: 9px 12px; margin-bottom: 14px; font-size: 13px;
+           border: 1px solid; background: #12261a; border-color: #245c39; color: #a5e2bd; }
+  .flash.error { background: #2a1414; border-color: #6a2b2b; color: #f0b4b4; }
+  .tag { display: inline-block; font: 11px var(--mono); padding: 0 6px; border-radius: 3px;
+         border: 1px solid var(--line); color: var(--dim); }
+  .tag.on { color: var(--ok); border-color: #2a5a3d; }
+  pre.dump { margin: 10px 0 0; background: #0b1015; border: 1px solid var(--line); border-radius: 6px;
+             padding: 10px 12px; font: 12px/1.5 var(--mono); max-height: 300px; overflow: auto;
+             white-space: pre-wrap; word-break: break-all; }
+  code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>精简置备 / 快照一致性演练</h1>
+  <p>生产卷与测试卷共享同一块池 · 4 KiB 逻辑块 · 快照创建后的块不可被生产卷覆盖 · 预留之外的空位先到先得</p>
+</header>
+<main>
+  {% for message, is_error in flashes %}
+    <div class="flash{% if is_error %} error{% endif %}">{{ message }}</div>
+  {% endfor %}
+
+  {% if not state.pool %}
+  <div class="panel">
+    <h2>开场：设定块池</h2>
+    <form method="post" action="{{ url_for('setup') }}" class="row">
+      <label class="hint" for="capacity">池容量（块）</label>
+      <input id="capacity" type="number" name="capacity" min="1" max="2000000" placeholder="如 10000" required>
+      <label class="hint" for="prod_blocks">生产卷逻辑块数</label>
+      <input id="prod_blocks" type="number" name="prod_blocks" min="1" max="2000000" placeholder="如 4000" required>
+      <label class="hint" for="test_blocks">测试卷逻辑块数</label>
+      <input id="test_blocks" type="number" name="test_blocks" min="1" max="2000000" placeholder="如 3000" required>
+      <button class="primary" type="submit">初始化</button>
+      <span class="hint">逻辑块容量不占实占；只有写入的块才占用池。</span>
+    </form>
+  </div>
+  {% else %}
+  {% set s = state.summary %}
+  {% set cap = s.capacity_blocks %}
+  {% set prod_zero = s.prod_used_blocks - s.snap_shared_blocks %}
+  <div class="panel">
+    <h2>块池</h2>
+    <div class="bar" title="实占 {{ s.used_physical_blocks }} / 容量 {{ cap }}">
+      <span class="seg-prod" style="width: {{ (prod_zero / cap * 100) if cap else 0 }}%"></span>
+      <span class="seg-test" style="width: {{ (s.test_used_blocks / cap * 100) if cap else 0 }}%"></span>
+      <span class="seg-shared" style="width: {{ (s.snap_shared_blocks / cap * 100) if cap else 0 }}%"></span>
+      <span class="seg-extra" style="width: {{ (s.snap_only_blocks / cap * 100) if cap else 0 }}%"></span>
+    </div>
+    <div class="legend">
+      <span><i style="background: var(--accent)"></i>生产独占 {{ prod_zero }}</span>
+      <span><i style="background: var(--ok)"></i>测试 {{ s.test_used_blocks }}</span>
+      <span><i style="background: var(--warn)"></i>快照独有 {{ s.snap_only_blocks }}</span>
+      <span><i style="background: #7d6bb3"></i>快照共享 {{ s.snap_shared_blocks }}</span>
+      <span>空闲 {{ s.free_blocks }}</span>
+    </div>
+
+    <table style="margin-top: 14px">
+      <tr><th>指标</th><th>块数</th><th>说明</th></tr>
+      <tr class="key"><td>实占</td><td>{{ s.used_physical_blocks }}</td><td style="text-align:left" class="hint">被任一引用占用的物理块，共用块只计一份</td></tr>
+      <tr><td>生产卷占用</td><td>{{ s.prod_used_blocks }}</td><td style="text-align:left" class="hint">生产卷已写入的逻辑块</td></tr>
+      <tr><td>快照独有</td><td>{{ s.snap_only_blocks }}</td><td style="text-align:left" class="hint">只被快照引用的块（生产卷已改写让位）</td></tr>
+      <tr><td>快照共享</td><td>{{ s.snap_shared_blocks }}</td><td style="text-align:left" class="hint">生产卷与快照共同引用、只计一份的块</td></tr>
+      <tr><td>测试卷占用</td><td>{{ s.test_used_blocks }}</td><td style="text-align:left" class="hint">测试卷已写入的逻辑块</td></tr>
+      <tr class="key"><td>预留</td><td>{{ s.reserved_blocks }}</td><td style="text-align:left" class="hint">空闲中必须留给生产卷的块数</td></tr>
+      <tr class="derived"><td>未写块配额</td><td>{{ s.reserved_unfulfilled_blocks }}</td><td style="text-align:left" class="hint">尚未写入的生产逻辑块 × 1</td></tr>
+      <tr class="derived"><td>快照共享写时复制</td><td>{{ s.reserved_cow_blocks }}</td><td style="text-align:left" class="hint">仍被快照钉住、重写时需要复制让位的生产块 × 1</td></tr>
+      <tr class="key"><td>可再分给测试卷</td><td>{{ s.allocatable_to_test_blocks }}</td><td style="text-align:left" class="hint">空闲 − 预留</td></tr>
+      <tr class="derived"><td>空闲</td><td>{{ s.free_blocks }}</td><td style="text-align:left" class="hint">池容量 − 实占</td></tr>
+      <tr class="derived"><td>尚未分给测试卷</td><td>{{ s.unallocated_blocks }}</td><td style="text-align:left" class="hint">可再分给测试卷 − 测试卷占用；为 0 即余量耗尽</td></tr>
+      <tr><td>快照</td><td>{{ s.snapshots|length }}</td><td style="text-align:left" class="hint">当前最多一份只读快照</td></tr>
+    </table>
+    <p class="hint" style="margin:10px 0 0">
+      预留 = 尚未写的生产逻辑块 + 仍被快照钉住的生产块。生产卷只需满足自己的预留，重写永远不被快照阻断。
+      测试卷只能使用「可再分给测试卷」的余量；余量为零时仍可覆盖自己已有的块（原地改写，净占用不变），但不能申请新块。
+      创建快照前会先核对快照后的预留，空间不够就整笔拒绝，原数据与已有快照保持不变。
+    </p>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="panel">
+        <h2>生产卷</h2>
+        <div class="row">
+          <form class="inline" method="post" action="{{ url_for('prod_write') }}">
+            <input type="number" name="block" min="0" max="{{ s.prod_blocks - 1 }}" placeholder="块号" required>
+            <input type="text" name="data" class="wide" placeholder="文本内容（≤4096 字节）" required>
+            <button type="submit">写入</button>
+          </form>
+          <span class="hint">逻辑块 0–{{ s.prod_blocks - 1 }}</span>
+        </div>
+        <div class="row">
+          <form class="inline" method="post" action="{{ url_for('prod_read') }}">
+            <input type="number" name="block" min="0" max="{{ s.prod_blocks - 1 }}" placeholder="块号" required>
+            <button type="submit">读取</button>
+          </form>
+          <form class="inline" method="post" action="{{ url_for('snapshot_create') }}">
+            <button class="primary" type="submit"{% if s.snapshots %} disabled title="已有快照"{% endif %}>创建只读快照</button>
+          </form>
+          <span class="hint">{% if s.snapshots %}已有 {{ s.snapshots|length }} 份快照{% else %}尚无快照{% endif %}</span>
+        </div>
+        {% if state.reads.get('prod') %}
+        <pre class="dump">生产卷 块 {{ state.reads['prod'].block }}
+字节数：{{ state.reads['prod'].size }}
+{% for line in state.reads['prod'].text.splitlines() %}{{ line }}
+{% endfor %}</pre>
+        {% endif %}
+      </div>
+
+      {% if s.snapshots %}
+      <div class="panel">
+        <h2>只读快照</h2>
+        {% for snap in s.snapshots %}
+        <div class="row" style="justify-content: space-between">
+          <div>
+            <code>快照 #{{ snap.id }}</code> <span class="tag on">只读</span>
+            <span class="hint">创建于 {{ snap.created_at }} · {{ snap.block_count }} 块</span>
+          </div>
+          <div class="row" style="margin:0">
+            <form class="inline" method="post" action="{{ url_for('snapshot_read', sid=snap.id) }}">
+              <input type="number" name="block" min="0" max="{{ snap.block_count - 1 }}" placeholder="块号" required>
+              <button type="submit">读取</button>
+            </form>
+            <form class="inline" method="post" action="{{ url_for('snapshot_delete', sid=snap.id) }}"
+                  onsubmit="return confirm('删除该快照？');">
+              <button class="danger" type="submit">删除</button>
+            </form>
+          </div>
+        </div>
+        {% if state.reads.get('snap') and state.reads['snap'].id == snap.id %}
+        <pre class="dump">快照 #{{ snap.id }} 块 {{ state.reads['snap'].block }}
+字节数：{{ state.reads['snap'].size }}
+{% for line in state.reads['snap'].text.splitlines() %}{{ line }}
+{% endfor %}</pre>
+        {% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+
+    <div>
+      <div class="panel">
+        <h2>测试卷</h2>
+        <div class="row">
+          <form class="inline" method="post" action="{{ url_for('test_write') }}">
+            <input type="number" name="block" min="0" max="{{ s.test_blocks - 1 }}" placeholder="块号" required>
+            <input type="text" name="data" class="wide" placeholder="文本内容（≤4096 字节）" required>
+            <button type="submit">写入</button>
+          </form>
+        </div>
+        <div class="row">
+          <form class="inline" method="post" action="{{ url_for('test_read') }}">
+            <input type="number" name="block" min="0" max="{{ s.test_blocks - 1 }}" placeholder="块号" required>
+            <button type="submit">读取</button>
+          </form>
+          <span class="hint">逻辑块 0–{{ s.test_blocks - 1 }}，可使用余量 {{ s.allocatable_to_test_blocks }}</span>
+        </div>
+        {% if state.reads.get('test') %}
+        <pre class="dump">测试卷 块 {{ state.reads['test'].block }}
+字节数：{{ state.reads['test'].size }}
+{% for line in state.reads['test'].text.splitlines() %}{{ line }}
+{% endfor %}</pre>
+        {% endif %}
+      </div>
+
+      <div class="panel">
+        <h2>卷配置</h2>
+        <table>
+          <tr><td>池容量</td><td>{{ s.capacity_blocks }}</td></tr>
+          <tr><td>物理块大小</td><td>{{ s.block_bytes }} B</td></tr>
+          <tr><td>池字节</td><td>{{ s.capacity_bytes }}</td></tr>
+          <tr><td>生产卷逻辑块</td><td>{{ s.prod_blocks }}</td></tr>
+          <tr><td>测试卷逻辑块</td><td>{{ s.test_blocks }}</td></tr>
+          <tr><td>逻辑块大小</td><td>{{ s.block_size }} B</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -1,0 +1,16 @@
+services:
+  sparsepool:
+    build: .
+    image: sparsepool-drill:latest
+    container_name: sparsepool-drill
+    ports:
+      - "${SPARSEPOOL_PORT:-8000}:8000"
+    environment:
+      SPARSEPOOL_DB: /data/sparsepool.db
+    volumes:
+      - sparsepool-data:/data
+    restart: unless-stopped
+
+volumes:
+  sparsepool-data:
+    name: sparsepool-data
